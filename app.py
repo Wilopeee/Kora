@@ -34,13 +34,13 @@ FICHIER_USERS = "users.json"
 
 def charger_utilisateurs():
     if os.path.exists(FICHIER_USERS):
-        with open(FICHIER_USERS, "r") as f:
+        with open(FICHIER_USERS, "r", encoding="utf-8") as f:
             return json.load(f)
     return {}
 
 def sauvegarder_utilisateurs(users):
-    with open(FICHIER_USERS, "w") as f:
-        json.dump(users, f)
+    with open(FICHIER_USERS, "w", encoding="utf-8") as f:
+        json.dump(users, f, ensure_ascii=False, indent=2)
 
 def hasher_mdp(mdp):
     return hashlib.sha256(mdp.encode()).hexdigest()
@@ -50,7 +50,7 @@ if "utilisateur" not in st.session_state:
 
 # --- CONFIGURATION API ---
 API_KEY = st.secrets["OPENROUTER_API_KEY"]
-URL_API = "https://openrouter.ai"
+URL_API = "https://openrouter.ai/api/v1"
 
 client = OpenAI(
     base_url=URL_API,
@@ -89,6 +89,7 @@ with st.sidebar:
                 else:
                     users[new_user] = {
                         "mdp": hasher_mdp(new_mdp),
+                        "langue": "Français",
                         "ton": "Professionnel et direct",
                         "infos_perso": ""
                     }
@@ -96,7 +97,11 @@ with st.sidebar:
                     st.success("Compte créé ! Connectez-vous.")
     else:
         users = charger_utilisateurs()
-        profil = users.get(st.session_state.utilisateur, {"ton": "Professionnel et direct", "infos_perso": ""})
+        profil = users.get(st.session_state.utilisateur, {
+            "langue": "Français",
+            "ton": "Professionnel et direct",
+            "infos_perso": ""
+        })
         
         st.success(f"Connecté : **{st.session_state.utilisateur}**")
         if st.button("Se déconnecter", use_container_width=True):
@@ -109,30 +114,48 @@ with st.sidebar:
     # Paramètres de personnalisation
     st.markdown("### ⚙️ Personnalisation")
     
+    # Sélecteur de langue
+    options_langues = [
+        "Français",
+        "English (Anglais)",
+        "Español (Espagnol)",
+        "العربية (Arabe)",
+        "Deutsch (Allemand)",
+        "Italiano (Italien)",
+        "Português (Portugais)"
+    ]
+    langue_defaut = profil.get("langue", "Français") if st.session_state.utilisateur else "Français"
+    index_langue = options_langues.index(langue_defaut) if langue_defaut in options_langues else 0
+    langue_choisie = st.selectbox("Langue de réponse :", options_langues, index=index_langue)
+    
+    # Sélecteur de ton
     options_ton = [
         "Professionnel et direct",
         "Décontracté et amical",
         "Créatif et inspirant",
         "Concis (réponses courtes)"
     ]
-    ton_defaut = profil["ton"] if st.session_state.utilisateur else "Professionnel et direct"
+    ton_defaut = profil.get("ton", "Professionnel et direct") if st.session_state.utilisateur else "Professionnel et direct"
     index_ton = options_ton.index(ton_defaut) if ton_defaut in options_ton else 0
-    
     ton_choisi = st.selectbox("Style de réponse :", options_ton, index=index_ton)
     
-    infos_defaut = profil["infos_perso"] if st.session_state.utilisateur else ""
+    # Infos personnalisées
+    infos_defaut = profil.get("infos_perso", "") if st.session_state.utilisateur else ""
     infos_perso = st.text_area(
         "Ce que Kora doit savoir sur vous :",
         value=infos_defaut,
-        placeholder="Ex: Je suis créateur de contenu, tutoie-moi, j'aime les réponses structurées...",
-        height=90
+        placeholder="Ex: Tutoie-moi, je fais des vidéos YouTube, j'aime les réponses structurées...",
+        height=85
     )
     
     creativite = st.slider("Créativité de l'IA", 0.0, 1.0, 0.7, 0.1)
     
     # Sauvegarde automatique des préférences si connecté
     if st.session_state.utilisateur:
-        if ton_choisi != profil.get("ton") or infos_perso != profil.get("infos_perso"):
+        if (langue_choisie != profil.get("langue") or 
+            ton_choisi != profil.get("ton") or 
+            infos_perso != profil.get("infos_perso")):
+            users[st.session_state.utilisateur]["langue"] = langue_choisie
             users[st.session_state.utilisateur]["ton"] = ton_choisi
             users[st.session_state.utilisateur]["infos_perso"] = infos_perso
             sauvegarder_utilisateurs(users)
@@ -146,7 +169,7 @@ with st.sidebar:
 
 # --- EN-TÊTE PRINCIPAL ---
 nom_affiche = f", {st.session_state.utilisateur}" if st.session_state.utilisateur else ""
-st.markdown(f'<p class="main-title">Kora</p>', unsafe_allow_html=True)
+st.markdown('<p class="main-title">Kora</p>', unsafe_allow_html=True)
 st.markdown(f'<p class="subtitle">Que souhaitez-vous accomplir aujourd\'hui{nom_affiche} ?</p>', unsafe_allow_html=True)
 
 # --- CONSTRUCTION DYNAMIQUE DU CERVEAU DE KORA ---
@@ -154,6 +177,7 @@ PROMPT_SYSTEME = f"""
 Tu es Kora. Tu parles de manière fluide, naturelle et pertinente, comme un assistant humain très compétent.
 N'utilise jamais de formules robotiques ("En tant qu'IA...", "Voici la réponse à votre demande...", "Bien sûr !"). Va droit au but.
 
+LANGUE OBLIGATOIRE POUR TES RÉPONSES : {langue_choisie}
 STYLE DEMANDÉ PAR L'UTILISATEUR : {ton_choisi}
 INFORMATIONS SUR L'UTILISATEUR : {infos_perso if infos_perso else "Aucune information particulière."}
 
@@ -199,7 +223,7 @@ if prompt := st.chat_input("Écrivez votre message ou /image..."):
             else:
                 with st.spinner("Création de l'image en cours..."):
                     prompt_encode = urllib.parse.quote(description)
-                    url_image = f"https://pollinations.ai{prompt_encode}?nologo=true"
+                    url_image = f"https://image.pollinations.ai/prompt/{prompt_encode}?nologo=true"
                     st.image(url_image, caption=description)
                     st.session_state.messages.append({
                         "role": "assistant",
@@ -212,11 +236,11 @@ if prompt := st.chat_input("Écrivez votre message ou /image..."):
         else:
             with st.spinner("Rédaction en cours..."):
                 try:
-                    historique_texte = [
-                        {"role": m["role"], "content": m["content"]}
-                        for m in st.session_state.messages
-                        if m.get("type") != "image"
-                    ]
+                    historique_texte = []
+                    for m in st.session_state.messages:
+                        if m.get("type") != "image":
+                            historique_texte.append({"role": m["role"], "content": m["content"]})
+
                     response = client.chat.completions.create(
                         model="openrouter/free",
                         messages=historique_texte,
