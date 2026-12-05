@@ -78,6 +78,19 @@ def secret(nom, defaut=None):
         return os.environ.get(nom, defaut)
 
 
+# --- Paiement (Stripe) : actif seulement si les 3 variables sont définies ---
+STRIPE_KEY = (secret("STRIPE_SECRET_KEY") or "").strip()
+STRIPE_PRICE = (secret("STRIPE_PRICE_ID") or "").strip()
+APP_URL = (secret("APP_URL") or "").strip().rstrip("/")
+PAIEMENT_ACTIF = bool(STRIPE_KEY and STRIPE_PRICE and APP_URL)
+
+# Ce que l'abonnement Premium débloque (retire ou ajoute des fonctions ici).
+FONCTIONS_PREMIUM = {"image"}
+LIBELLES_PREMIUM = {"image": "la génération d'images (/image)"}
+STATUTS_ACTIFS = ("active", "trialing")
+VERIF_PREMIUM_SEC = 3600  # on revérifie l'abonnement auprès de Stripe au plus une fois par heure
+
+
 def liste_modeles():
     brut = secret("MODELES", [])
     if isinstance(brut, str):
@@ -507,6 +520,140 @@ def noter_echec(cle):
 
 
 # ============================================================
+# PAIEMENT (Stripe Checkout, sans webhook)
+# ============================================================
+STRIPE_API = "https://api.stripe.com/v1"
+
+
+def stripe_req(methode, chemin, data=None, params=None):
+    rep = requests.request(
+        methode, f"{STRIPE_API}/{chemin}", data=data, params=params, auth=(STRIPE_KEY, ""), timeout=15
+    )
+    try:
+        corps = rep.json()
+    except ValueError:
+        corps = {}
+    if rep.status_code >= 400:
+        detail = (corps.get("error") or {}).get("message") or rep.text[:200]
+        raise RuntimeError(f"Stripe {rep.status_code} : {detail}")
+    return corps
+
+
+def abonnement_actif(abo):
+    return bool(abo) and abo.get("statut") in STATUTS_ACTIFS
+
+
+def est_premium():
+    if not PAIEMENT_ACTIF:
+        return True  # paiement non configuré : tout reste ouvert
+    return abonnement_actif(st.session_state.abo)
+
+
+def acces(fonction):
+    return fonction not in FONCTIONS_PREMIUM or est_premium()
+
+
+def charger_abo_session(user=None):
+    s = st.session_state
+    s.abo = (user or {}).get("abo")
+    s.premium_verif = 0.0
+    s.checkout_url = None
+    s.portail_url = None
+
+
+def sauver_abo(abo):
+    s = st.session_state
+    STOCKAGE.maj_utilisateur(s.utilisateur, {"abo": abo})  # peut lever : l'appelant gère
+    s.abo = abo
+    s.premium_verif = time.time()
+
+
+def creer_session_paiement():
+    """Bouton « Passer Premium » : crée la page de paiement Stripe et mémorise son adresse."""
+    s = st.session_state
+    if not s.utilisateur:
+        return
+    try:
+        rep = stripe_req(
+            "POST",
+            "checkout/sessions",
+            data={
+                "mode": "subscription",
+                "line_items[0][price]": STRIPE_PRICE,
+                "line_items[0][quantity]": 1,
+                "client_reference_id": s.utilisateur,
+                "subscription_data[metadata][pseudo]": s.utilisateur,
+                "success_url": f"{APP_URL}/?session_id={{CHECKOUT_SESSION_ID}}",
+                "cancel_url": APP_URL,
+                "locale": "fr",
+            },
+        )
+        s.checkout_url = rep["url"]
+    except Exception as e:
+        signaler_erreur("Impossible d'ouvrir la page de paiement pour le moment.", e)
+
+
+def activer_abonnement(session_id):
+    """Vérifie auprès de Stripe que la session est payée ET qu'elle appartient à ce compte."""
+    s = st.session_state
+    sess = stripe_req("GET", f"checkout/sessions/{session_id}", params={"expand[]": "subscription"})
+    sub = sess.get("subscription")
+    valide = (
+        isinstance(sub, dict)
+        and sess.get("client_reference_id") == s.utilisateur
+        and sess.get("mode") == "subscription"
+        and sess.get("status") == "complete"
+        and sub.get("status") in STATUTS_ACTIFS
+    )
+    if not valide:
+        return False
+    sauver_abo({"customer": sess.get("customer"), "sub": sub.get("id"), "statut": sub["status"]})
+    return True
+
+
+def rafraichir_premium():
+    """Revérifie l'état de l'abonnement chez Stripe (résiliation, impayé...), au plus une fois par heure."""
+    s = st.session_state
+    abo = s.abo
+    if not (s.utilisateur and abo and abo.get("sub")):
+        return
+    if time.time() - s.premium_verif < VERIF_PREMIUM_SEC:
+        return
+    s.premium_verif = time.time()  # même en cas d'échec : nouvel essai dans une heure
+    try:
+        sub = stripe_req("GET", f"subscriptions/{abo['sub']}")
+        if sub.get("status") and sub["status"] != abo.get("statut"):
+            sauver_abo({**abo, "statut": sub["status"]})
+    except Exception as e:
+        log_erreur(e)  # Stripe injoignable : on garde l'état connu
+
+
+def actualiser_abo():
+    """Bouton « J'ai payé » : recharge l'abonnement enregistré (activé depuis un autre onglet)."""
+    s = st.session_state
+    try:
+        _, user = STOCKAGE.trouver_utilisateur(s.utilisateur)
+    except Exception as e:
+        signaler_erreur("Actualisation impossible pour le moment.", e)
+        return
+    s.abo = (user or {}).get("abo")
+    s.premium_verif = 0.0
+    s.checkout_url = None
+
+
+def ouvrir_portail():
+    """Portail Stripe : changer de carte, voir les factures, résilier."""
+    s = st.session_state
+    try:
+        rep = stripe_req(
+            "POST", "billing_portal/sessions", data={"customer": s.abo["customer"], "return_url": APP_URL}
+        )
+        s.portail_url = rep["url"]
+    except Exception as e:
+        signaler_erreur("Impossible d'ouvrir la gestion de l'abonnement pour le moment.", e)
+
+
+# ============================================================
 # ÉTAT DE SESSION
 # ============================================================
 for _cle, _val in {
@@ -518,6 +665,10 @@ for _cle, _val in {
     "doc_texte": "",
     "uploader_id": 0,
     "convs_cache": None,
+    "abo": None,
+    "premium_verif": 0.0,
+    "checkout_url": None,
+    "portail_url": None,
 }.items():
     st.session_state.setdefault(_cle, _val)
 
@@ -636,6 +787,7 @@ def cb_connexion():
         s.utilisateur = pseudo
         s.convs_cache = None
         charger_prefs_session(user)
+        charger_abo_session(user)
         nouvelle_discussion()
     else:
         noter_echec(cle)
@@ -666,12 +818,14 @@ def cb_inscription():
         return
     s.utilisateur = pseudo
     s.convs_cache = None
+    charger_abo_session()
     s.auth_msg = ("success", "Compte créé, vous êtes connecté !")
 
 
 def cb_deconnexion():
     st.session_state.utilisateur = None
     st.session_state.convs_cache = None
+    charger_abo_session()
     nouvelle_discussion()
 
 
@@ -837,6 +991,23 @@ def afficher_message(m):
 
 
 # ============================================================
+# RETOUR DE PAIEMENT & ÉTAT DE L'ABONNEMENT
+# ============================================================
+if PAIEMENT_ACTIF and st.session_state.utilisateur:
+    _sid = st.query_params.get("session_id")
+    if _sid and _sid != st.session_state.get("sid_echoue"):
+        try:
+            if re.fullmatch(r"cs_[A-Za-z0-9_]{10,200}", _sid) and activer_abonnement(_sid):
+                st.session_state.auth_msg = ("success", "Abonnement Premium activé, merci !")
+            else:
+                st.session_state.flash = "Ce paiement n'a pas pu être validé pour ce compte."
+            del st.query_params["session_id"]
+        except Exception as e:
+            st.session_state.sid_echoue = _sid  # pas de nouvel essai avant rechargement de la page
+            signaler_erreur("Vérification du paiement impossible pour le moment. Rechargez la page pour réessayer.", e)
+    rafraichir_premium()
+
+# ============================================================
 # BARRE LATÉRALE
 # ============================================================
 with st.sidebar:
@@ -858,6 +1029,25 @@ with st.sidebar:
     else:
         st.success(f"Connecté : **{st.session_state.utilisateur}**")
         st.button("Se déconnecter", on_click=cb_deconnexion)
+
+        if PAIEMENT_ACTIF:
+            abo = st.session_state.abo
+            if abonnement_actif(abo):
+                st.caption("⭐ Abonnement Premium actif")
+            else:
+                if st.session_state.checkout_url:
+                    st.link_button("Payer sur Stripe ➜", st.session_state.checkout_url, type="primary")
+                    st.button("🔄 J'ai payé : actualiser", on_click=actualiser_abo)
+                else:
+                    st.button("⭐ Passer Premium", on_click=creer_session_paiement)
+                avantages = ", ".join(LIBELLES_PREMIUM[f] for f in sorted(FONCTIONS_PREMIUM) if f in LIBELLES_PREMIUM)
+                if avantages:
+                    st.caption(f"Premium débloque {avantages}. Paiement sécurisé par Stripe.")
+            if abo and abo.get("customer"):
+                if st.session_state.portail_url:
+                    st.link_button("Gérer / résilier mon abonnement", st.session_state.portail_url)
+                else:
+                    st.button("Gérer mon abonnement", on_click=ouvrir_portail)
 
     message_auth = st.session_state.pop("auth_msg", None)
     if message_auth:
@@ -1007,7 +1197,13 @@ if erreur:
 if a_generer:
     derniere = st.session_state.messages[-1]["content"]
     with st.chat_message("assistant", avatar="🔹"):
-        if est_commande_image(derniere):
+        if est_commande_image(derniere) and not acces("image"):
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": "⭐ La génération d'images est réservée aux abonnés **Premium**. "
+                           "Connectez-vous, puis cliquez sur « Passer Premium » dans la barre latérale.",
+            })
+        elif est_commande_image(derniere):
             description = derniere.strip()[6:].strip()
             if description:
                 generer_image(description)
