@@ -1,20 +1,18 @@
-"""Kora — assistant IA (Streamlit + OpenRouter)."""
+"""Kora — assistant IA (Streamlit + OpenRouter + Supabase)."""
 import hashlib
 import hmac
-import json
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
 from datetime import datetime
-from pathlib import Path
 from urllib.parse import quote
 
 import requests
 import streamlit as st
 from openai import OpenAI
+from supabase import create_client
 
 try:
     from pypdf import PdfReader
@@ -37,7 +35,8 @@ st.markdown(
     <style>
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
-    [data-testid="stToolbar"] {visibility: hidden;}
+    [data-testid="stToolbarActions"] {visibility: hidden;}
+    [data-testid="stMainMenu"] {visibility: hidden;}
     [data-testid="stDecoration"] {display: none;}
 
     .main-title {
@@ -60,9 +59,6 @@ st.markdown(
 # ============================================================
 # CONFIGURATION
 # ============================================================
-FICHIER_USERS = Path("users.json")
-DOSSIER_CONVS = Path("conversations")
-
 PBKDF2_ITER = 200_000
 MAX_HISTORIQUE = 20
 MAX_DOC_CHARS = 12_000
@@ -200,13 +196,16 @@ OPTIONS_VALIDES = {
 }
 
 # ============================================================
-# CLIENT API
+# CLIENTS API (OPENROUTER & SUPABASE)
 # ============================================================
 CLE_API = secret("OPENROUTER_API_KEY")
-if not CLE_API:
+SUPA_URL = secret("SUPABASE_URL")
+SUPA_KEY = secret("SUPABASE_KEY")
+
+if not CLE_API or not SUPA_URL or not SUPA_KEY:
     st.error(
-        "Clé API introuvable. Ajoute `OPENROUTER_API_KEY` dans `.streamlit/secrets.toml` "
-        "(ou dans les *Secrets* de Streamlit Cloud, ou comme variable d'environnement)."
+        "Clés manquantes. Ajoutez `OPENROUTER_API_KEY`, `SUPABASE_URL` et `SUPABASE_KEY` "
+        "(clé `service_role`) dans `.streamlit/secrets.toml` ou les Secrets de Streamlit Cloud."
     )
     st.stop()
 
@@ -220,12 +219,9 @@ def get_client(cle):
     )
 
 
-client = get_client(CLE_API)
-
-
 @st.cache_resource
-def get_verrou():
-    return threading.Lock()
+def get_supabase(url, key):
+    return create_client(url, key)
 
 
 @st.cache_resource
@@ -233,247 +229,55 @@ def get_registre_echecs():
     return {}
 
 
-VERROU = get_verrou()
+client = get_client(CLE_API)
+supa = get_supabase(SUPA_URL, SUPA_KEY)
 ECHECS = get_registre_echecs()
 
 # ============================================================
-# STOCKAGE (JSON, écriture atomique)
+# STOCKAGE SUPABASE
 # ============================================================
 
 
-def lire_json(chemin, defaut):
-    try:
-        with open(chemin, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return defaut
+def charger_utilisateur(saisie):
+    cle = saisie.strip().lower()
+    if not cle:
+        return None, None
+    res = supa.table("kora_users").select("pseudo, data").eq("pseudo_lower", cle).execute()
+    if res.data:
+        row = res.data[0]
+        return row["pseudo"], row["data"]
+    return None, None
 
 
-def ecrire_json(chemin, data):
-    tmp = Path(str(chemin) + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, chemin)
+def maj_utilisateur(pseudo, **champs):
+    cle = pseudo.strip().lower()
+    _, data = charger_utilisateur(cle)
+    if data is not None:
+        data.update(champs)
+        supa.table("kora_users").update({"data": data}).eq("pseudo_lower", cle).execute()
 
 
-SUPABASE_URL = (secret("SUPABASE_URL") or "").strip().rstrip("/")
-SUPABASE_KEY = (secret("SUPABASE_KEY") or "").strip()
-
-
-class StockageLocal:
-    """Fichiers JSON locaux : pratique en local, mais effacés au redémarrage sur Streamlit Cloud."""
-
-    nom = "local"
-
-    def __init__(self):
-        DOSSIER_CONVS.mkdir(exist_ok=True)
-
-    @staticmethod
-    def _fichier_convs(pseudo):
-        nom = hashlib.sha256(pseudo.encode("utf-8")).hexdigest()[:20]
-        return DOSSIER_CONVS / f"{nom}.json"
-
-    def trouver_utilisateur(self, saisie):
-        cle = saisie.strip().lower()
-        with VERROU:
-            users = lire_json(FICHIER_USERS, {})
-        pseudo = next((k for k in users if k.lower() == cle), None)
-        return (pseudo, users[pseudo]) if pseudo else (None, None)
-
-    def creer_utilisateur(self, pseudo, data):
-        with VERROU:
-            users = lire_json(FICHIER_USERS, {})
-            if any(k.lower() == pseudo.lower() for k in users):
-                return False
-            users[pseudo] = data
-            ecrire_json(FICHIER_USERS, users)
-        return True
-
-    def maj_utilisateur(self, pseudo, champs):
-        with VERROU:
-            users = lire_json(FICHIER_USERS, {})
-            if pseudo in users:
-                users[pseudo].update(champs)
-                ecrire_json(FICHIER_USERS, users)
-
-    def lister_convs(self, pseudo):
-        with VERROU:
-            convs = lire_json(self._fichier_convs(pseudo), {})
-        triees = sorted(convs.items(), key=lambda kv: kv[1].get("maj", 0), reverse=True)
-        return [
-            {"id": cid, "titre": c.get("titre", TITRE_DEFAUT), "maj": c.get("maj", 0)}
-            for cid, c in triees
-        ]
-
-    def lire_conv(self, pseudo, cid):
-        with VERROU:
-            return lire_json(self._fichier_convs(pseudo), {}).get(cid)
-
-    def ecrire_conv(self, pseudo, cid, conv):
-        with VERROU:
-            chemin = self._fichier_convs(pseudo)
-            convs = lire_json(chemin, {})
-            convs[cid] = conv
-            if len(convs) > MAX_CONVS:
-                recentes = sorted(convs.items(), key=lambda kv: kv[1].get("maj", 0), reverse=True)
-                convs = dict(recentes[:MAX_CONVS])
-            ecrire_json(chemin, convs)
-
-    def supprimer_conv(self, pseudo, cid):
-        with VERROU:
-            chemin = self._fichier_convs(pseudo)
-            convs = lire_json(chemin, {})
-            if convs.pop(cid, None) is not None:
-                ecrire_json(chemin, convs)
-
-
-class StockageSupabase:
-    """Base Supabase (Postgres) via l'API REST : les données survivent aux redémarrages."""
-
-    nom = "supabase"
-
-    def __init__(self, url, cle):
-        self.base = f"{url}/rest/v1"
-        self.http = requests.Session()
-        entetes = {"apikey": cle, "Content-Type": "application/json"}
-        # Les clés « sb_secret_... » ne sont pas des JWT : elles vont dans `apikey` uniquement.
-        # Seule l'ancienne clé service_role (un JWT, qui commence par « eyJ ») va aussi dans Authorization.
-        if cle.startswith("eyJ"):
-            entetes["Authorization"] = f"Bearer {cle}"
-        self.http.headers.update(entetes)
-
-    def _req(self, methode, table, params=None, corps=None, prefer=None, ok=(200, 201, 204)):
-        entetes = {"Prefer": prefer} if prefer else None
-        rep = self.http.request(
-            methode, f"{self.base}/{table}", params=params, json=corps, headers=entetes, timeout=15
-        )
-        if rep.status_code not in ok:
-            raise RuntimeError(f"Supabase {methode} {table} -> {rep.status_code} : {rep.text[:200]}")
-        return rep
-
-    def trouver_utilisateur(self, saisie):
-        lignes = self._req(
-            "GET",
-            "kora_users",
-            params={"pseudo_lower": f"eq.{saisie.strip().lower()}", "select": "pseudo,data", "limit": 1},
-        ).json()
-        return (lignes[0]["pseudo"], lignes[0]["data"]) if lignes else (None, None)
-
-    def creer_utilisateur(self, pseudo, data):
-        rep = self._req(
-            "POST",
-            "kora_users",
-            corps={"pseudo_lower": pseudo.lower(), "pseudo": pseudo, "data": data},
-            prefer="return=minimal",
-            ok=(201, 204, 409),
-        )
-        return rep.status_code != 409  # 409 = pseudo déjà pris
-
-    def maj_utilisateur(self, pseudo, champs):
-        filtre = {"pseudo_lower": f"eq.{pseudo.lower()}"}
-        lignes = self._req("GET", "kora_users", params={**filtre, "select": "data", "limit": 1}).json()
-        if not lignes:
-            return
-        data = {**lignes[0]["data"], **champs}
-        self._req("PATCH", "kora_users", params=filtre, corps={"data": data}, prefer="return=minimal")
-
-    def lister_convs(self, pseudo):
-        lignes = self._req(
-            "GET",
-            "kora_convs",
-            params={
-                "pseudo_lower": f"eq.{pseudo.lower()}",
-                "select": "conv_id,titre,maj",
-                "order": "maj.desc",
-                "limit": 30,
-            },
-        ).json()
-        return [{"id": r["conv_id"], "titre": r["titre"], "maj": r["maj"]} for r in lignes]
-
-    def lire_conv(self, pseudo, cid):
-        lignes = self._req(
-            "GET",
-            "kora_convs",
-            params={
-                "pseudo_lower": f"eq.{pseudo.lower()}",
-                "conv_id": f"eq.{cid}",
-                "select": "titre,data",
-                "limit": 1,
-            },
-        ).json()
-        if not lignes:
-            return None
-        return {**lignes[0]["data"], "titre": lignes[0]["titre"]}
-
-    def ecrire_conv(self, pseudo, cid, conv):
-        cle = pseudo.lower()
-        self._req(
-            "POST",
-            "kora_convs",
-            corps={
-                "pseudo_lower": cle,
-                "conv_id": cid,
-                "titre": conv["titre"],
-                "maj": conv["maj"],
-                "data": {k: conv[k] for k in ("messages", "doc_nom", "doc_texte")},
-            },
-            prefer="resolution=merge-duplicates,return=minimal",
-        )
-        # On ne garde que les MAX_CONVS discussions les plus récentes.
-        en_trop = self._req(
-            "GET",
-            "kora_convs",
-            params={
-                "pseudo_lower": f"eq.{cle}",
-                "select": "conv_id",
-                "order": "maj.desc",
-                "offset": MAX_CONVS,
-                "limit": 100,
-            },
-        ).json()
-        if en_trop:
-            ids = ",".join(r["conv_id"] for r in en_trop)
-            self._req(
-                "DELETE",
-                "kora_convs",
-                params={"pseudo_lower": f"eq.{cle}", "conv_id": f"in.({ids})"},
-                prefer="return=minimal",
-            )
-
-    def supprimer_conv(self, pseudo, cid):
-        self._req(
-            "DELETE",
-            "kora_convs",
-            params={"pseudo_lower": f"eq.{pseudo.lower()}", "conv_id": f"eq.{cid}"},
-            prefer="return=minimal",
-        )
-
-
-@st.cache_resource
-def get_stockage(url, cle):
-    return StockageSupabase(url, cle) if url and cle else StockageLocal()
-
-
-STOCKAGE = get_stockage(SUPABASE_URL, SUPABASE_KEY)
-
-
-def log_erreur(e):
-    print(f"[Kora] {type(e).__name__}: {e}", flush=True)
-
-
-def signaler_erreur(message, e):
-    log_erreur(e)
-    if "flash" not in st.session_state:
-        st.session_state.flash = message
-
-
-def liste_convs():
-    s = st.session_state
-    if not s.utilisateur:
-        return []
-    if s.convs_cache is None:
-        s.convs_cache = STOCKAGE.lister_convs(s.utilisateur)
-    return s.convs_cache
+def charger_convs(pseudo):
+    cle = pseudo.strip().lower()
+    res = (
+        supa.table("kora_convs")
+        .select("conv_id, titre, maj, data")
+        .eq("pseudo_lower", cle)
+        .order("maj", desc=True)
+        .limit(MAX_CONVS)
+        .execute()
+    )
+    convs = {}
+    for row in res.data:
+        contenu = row.get("data") or {}
+        convs[row["conv_id"]] = {
+            "titre": row["titre"],
+            "maj": row["maj"],
+            "messages": contenu.get("messages", []),
+            "doc_nom": contenu.get("doc_nom"),
+            "doc_texte": contenu.get("doc_texte", ""),
+        }
+    return convs
 
 
 # ============================================================
@@ -517,7 +321,6 @@ for _cle, _val in {
     "doc_nom": None,
     "doc_texte": "",
     "uploader_id": 0,
-    "convs_cache": None,
 }.items():
     st.session_state.setdefault(_cle, _val)
 
@@ -546,10 +349,7 @@ def charger_prefs_session(user):
 def sauver_prefs():
     pseudo = st.session_state.utilisateur
     if pseudo:
-        try:
-            STOCKAGE.maj_utilisateur(pseudo, {c: st.session_state[k] for c, k in CLES_PREFS.items()})
-        except Exception as e:
-            signaler_erreur("Préférences non sauvegardées pour le moment.", e)
+        maj_utilisateur(pseudo, **{c: st.session_state[k] for c, k in CLES_PREFS.items()})
 
 
 def nouvelle_discussion():
@@ -566,18 +366,23 @@ def ouvrir_conversation(cid):
     s = st.session_state
     if not s.utilisateur:
         return
-    try:
-        conv = STOCKAGE.lire_conv(s.utilisateur, cid)
-    except Exception as e:
-        signaler_erreur("Impossible d'ouvrir cette discussion pour le moment.", e)
+    cle = s.utilisateur.strip().lower()
+    res = (
+        supa.table("kora_convs")
+        .select("titre, data")
+        .eq("pseudo_lower", cle)
+        .eq("conv_id", cid)
+        .execute()
+    )
+    if not res.data:
         return
-    if not conv:
-        return
+    row = res.data[0]
+    contenu = row.get("data") or {}
     s.conv_id = cid
-    s.messages = conv.get("messages", [])
-    s.titre = conv.get("titre", TITRE_DEFAUT)
-    s.doc_nom = conv.get("doc_nom")
-    s.doc_texte = conv.get("doc_texte", "")
+    s.messages = contenu.get("messages", [])
+    s.titre = row.get("titre", TITRE_DEFAUT)
+    s.doc_nom = contenu.get("doc_nom")
+    s.doc_texte = contenu.get("doc_texte", "")
     s.uploader_id += 1
 
 
@@ -585,12 +390,8 @@ def supprimer_conversation(cid):
     s = st.session_state
     if not s.utilisateur:
         return
-    try:
-        STOCKAGE.supprimer_conv(s.utilisateur, cid)
-    except Exception as e:
-        signaler_erreur("Suppression impossible pour le moment.", e)
-        return
-    s.convs_cache = None
+    cle = s.utilisateur.strip().lower()
+    supa.table("kora_convs").delete().eq("pseudo_lower", cle).eq("conv_id", cid).execute()
     if cid == s.conv_id:
         nouvelle_discussion()
 
@@ -599,18 +400,31 @@ def sauver_conv():
     s = st.session_state
     if not s.utilisateur or not s.messages:
         return
-    conv = {
+    cle = s.utilisateur.strip().lower()
+    payload = {
+        "pseudo_lower": cle,
+        "conv_id": s.conv_id,
         "titre": s.titre,
         "maj": time.time(),
-        "messages": s.messages,
-        "doc_nom": s.doc_nom,
-        "doc_texte": s.doc_texte.replace("\x00", ""),  # Postgres refuse le caractère nul
+        "data": {
+            "messages": s.messages,
+            "doc_nom": s.doc_nom,
+            "doc_texte": s.doc_texte,
+        },
     }
-    try:
-        STOCKAGE.ecrire_conv(s.utilisateur, s.conv_id, conv)
-        s.convs_cache = None
-    except Exception as e:
-        signaler_erreur("La discussion n'a pas pu être sauvegardée pour le moment.", e)
+    supa.table("kora_convs").upsert(payload).execute()
+
+    res = (
+        supa.table("kora_convs")
+        .select("conv_id")
+        .eq("pseudo_lower", cle)
+        .order("maj", desc=True)
+        .range(MAX_CONVS, MAX_CONVS + 20)
+        .execute()
+    )
+    if res.data:
+        a_supprimer = [r["conv_id"] for r in res.data]
+        supa.table("kora_convs").delete().eq("pseudo_lower", cle).in_("conv_id", a_supprimer).execute()
 
 
 def cb_connexion():
@@ -621,21 +435,12 @@ def cb_connexion():
     if trop_d_echecs(cle):
         s.auth_msg = ("error", "Trop de tentatives. Réessayez dans quelques minutes.")
         return
-    try:
-        pseudo, user = STOCKAGE.trouver_utilisateur(saisie)
-    except Exception as e:
-        log_erreur(e)
-        s.auth_msg = ("error", "Service de comptes indisponible, réessayez dans un instant.")
-        return
-    if pseudo and verifier_mdp(mdp, user["mdp"]):
-        if isinstance(user["mdp"], str):  # ancien format de mot de passe : on le met à niveau
-            try:
-                STOCKAGE.maj_utilisateur(pseudo, {"mdp": hasher_mdp(mdp)})
-            except Exception as e:
-                log_erreur(e)
+    pseudo, user_data = charger_utilisateur(saisie)
+    if pseudo and user_data and verifier_mdp(mdp, user_data["mdp"]):
+        if isinstance(user_data["mdp"], str):
+            maj_utilisateur(pseudo, mdp=hasher_mdp(mdp))
         s.utilisateur = pseudo
-        s.convs_cache = None
-        charger_prefs_session(user)
+        charger_prefs_session(user_data)
         nouvelle_discussion()
     else:
         noter_echec(cle)
@@ -652,26 +457,32 @@ def cb_inscription():
     if len(mdp) < 6:
         s.auth_msg = ("warning", "Mot de passe : 6 caractères minimum.")
         return
+
+    existant, _ = charger_utilisateur(pseudo)
+    if existant is not None:
+        s.auth_msg = ("error", "Ce pseudo est déjà pris.")
+        return
+
     nouveau = {cle: s[skey] for cle, skey in CLES_PREFS.items()}
     nouveau["mdp"] = hasher_mdp(mdp)
     nouveau["cree"] = datetime.now().isoformat(timespec="seconds")
+
     try:
-        cree = STOCKAGE.creer_utilisateur(pseudo, nouveau)
-    except Exception as e:
-        log_erreur(e)
-        s.auth_msg = ("error", "Service de comptes indisponible, réessayez dans un instant.")
-        return
-    if not cree:
+        supa.table("kora_users").insert({
+            "pseudo_lower": pseudo.lower(),
+            "pseudo": pseudo,
+            "data": nouveau,
+        }).execute()
+    except Exception:
         s.auth_msg = ("error", "Ce pseudo est déjà pris.")
         return
+
     s.utilisateur = pseudo
-    s.convs_cache = None
     s.auth_msg = ("success", "Compte créé, vous êtes connecté !")
 
 
 def cb_deconnexion():
     st.session_state.utilisateur = None
-    st.session_state.convs_cache = None
     nouvelle_discussion()
 
 
@@ -869,20 +680,15 @@ with st.sidebar:
     st.button("➕ Nouvelle discussion", on_click=nouvelle_discussion)
 
     if st.session_state.utilisateur:
-        try:
-            convs = liste_convs()
-        except Exception as e:
-            log_erreur(e)
-            convs = []
-            st.caption("Historique momentanément indisponible.")
+        convs = charger_convs(st.session_state.utilisateur)
         if convs:
             with st.expander("💬 Historique", expanded=True):
-                for conv in convs[:30]:
-                    cid = conv["id"]
+                triees = sorted(convs.items(), key=lambda kv: kv[1].get("maj", 0), reverse=True)
+                for cid, conv in triees[:30]:
                     col_titre, col_suppr = st.columns([5, 1])
                     actif = "● " if cid == st.session_state.conv_id else ""
                     col_titre.button(
-                        f"{actif}{conv['titre'][:28]}",
+                        f"{actif}{conv.get('titre', TITRE_DEFAUT)[:28]}",
                         key=f"open_{cid}",
                         on_click=ouvrir_conversation,
                         args=(cid,),
@@ -963,7 +769,7 @@ with st.sidebar:
 nom_affiche = f", {st.session_state.utilisateur}" if st.session_state.utilisateur else ""
 st.markdown('<p class="main-title">Kora</p>', unsafe_allow_html=True)
 st.markdown(
-    f'<p class="subtitle">Que souhaitez-vous accomplir aujourd\'hui{nom_affiche} ?</p>',
+    f'<p class="subtitle">Que souhaitez-vous accomplir aujourd'hui{nom_affiche} ?</p>',
     unsafe_allow_html=True,
 )
 
